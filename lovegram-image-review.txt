@@ -1,0 +1,252 @@
+LOVEGRAM IMAGE GENERATION REVIEW
+==========================================
+
+==========================================
+FILE: imagegen.js
+==========================================
+1: /**
+2:  * imagegen.js — Flux (NVIDIA) text-to-image generation.
+3:  * Shared by bot.js ("/img" command inside LoveAI chat) and routes/studio.routes.js
+4:  * (the standalone image-generation Studio page).
+5:  */
+6: 
+7: import fs from "fs";
+8: import path from "path";
+9: import { uid } from "./util.js";
+10: import { optimizeAndGetBasename } from "./imageOptimize.js";
+11: 
+12: const IMG_API_URL = "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.2-klein-4b";
+13: 
+14: const GEN_DIR = path.join(process.cwd(), "public", "uploads", "generated");
+15: if (!fs.existsSync(GEN_DIR)) fs.mkdirSync(GEN_DIR, { recursive: true });
+16: 
+17: export const NSFW_WORDS = [
+18:   "секс", "sex", "nude", "naked", "голая", "голий", "голa", "порно", "porn",
+19:   "еротик", "erotic", "xxx", "nsfw", "hentai", "хентай", "обнажен", "penis",
+20:   "vagina", "breast", "intercourse", "orgasm", "masturbat", "incest", "rape",
+21:   "изнасил", "педофил", "child porn", "underage", "неповнолітн",
+22: ];
+23: 
+24: export function checkNSFW(text) {
+25:   const low = (text || "").toLowerCase();
+26:   return NSFW_WORDS.find(w => low.includes(w)) || null;
+27: }
+28: 
+29: function cleanPrompt(value, max) {
+30:   return String(value || "").replace(/\u0000/g, "").trim().slice(0, max);
+31: }
+32: 
+33: function cleanDimension(value, fallback = 1024) {
+34:   const allowed = [512, 768, 1024];
+35:   const numeric = Number(value);
+36:   return allowed.includes(numeric) ? numeric : fallback;
+37: }
+38: 
+39: /**
+40:  * Generate one image from a text prompt via the Flux API and save it to disk.
+41:  * Returns a local `/uploads/generated/xxx.png` URL.
+42:  */
+43: export async function generateFluxImage({ prompt, negativePrompt = "", width = 1024, height = 1024, steps = 4 }) {
+44:   const cleanPositive = cleanPrompt(prompt, 1500);
+45:   const cleanNegative = cleanPrompt(negativePrompt, 800);
+46:   const safeWidth = cleanDimension(width);
+47:   const safeHeight = cleanDimension(height);
+48:   const safeSteps = Math.min(Math.max(Number(steps) || 4, 1), 4);
+49:   if (!cleanPositive) throw new Error("Промпт пустой");
+50: 
+51:   if (!process.env.NVIDIA_API_KEY_IMG) {
+52:     const err = new Error("NVIDIA_API_KEY_IMG не налаштовано на сервері");
+53:     err.code = "NO_KEY";
+54:     throw err;
+55:   }
+56:   const hit = checkNSFW(cleanPositive) || checkNSFW(cleanNegative);
+57:   if (hit) {
+58:     const err = new Error("Запит порушує правила використання (NSFW)");
+59:     err.code = "NSFW";
+60:     throw err;
+61:   }
+62: 
+63:   const r = await fetch(IMG_API_URL, {
+64:     method: "POST",
+65:     headers: {
+66:       Authorization:  `Bearer ${process.env.NVIDIA_API_KEY_IMG}`,
+67:       "Content-Type": "application/json",
+68:       Accept:         "application/json",
+69:     },
+70:     body: JSON.stringify({
+71:       prompt: cleanPositive,
+72:       negative_prompt: cleanNegative || undefined,
+73:       width: safeWidth,
+74:       height: safeHeight,
+75:       steps: safeSteps,
+76:     }),
+77:   });
+78:   const txt = await r.text();
+79:   if (!r.ok) throw new Error(`NVIDIA ${r.status}: ${txt}`);
+80:   const d = JSON.parse(txt);
+81:   const b64 = d.artifacts?.[0]?.base64 || d.image_base64 || d.output?.[0] || null;
+82:   if (!b64) throw new Error("Немає зображення у відповіді");
+83: 
+84:   const fileName = `${uid()}.png`;
+85:   fs.writeFileSync(path.join(GEN_DIR, fileName), Buffer.from(b64, "base64"));
+86:   const finalName = await optimizeAndGetBasename(path.join(GEN_DIR, fileName), { kind: "photo" });
+87:   return `/uploads/generated/${finalName}`;
+88: }
+
+==========================================
+FILE: routes\studio.routes.js
+==========================================
+1: import { Router } from "express";
+2: import { requireAuth } from "./auth.routes.js";
+3: import { generateFluxImage, checkNSFW } from "../imagegen.js";
+4: import { importImageFromUrl } from "../linkimport.js";
+5: 
+6: const router = Router();
+7: 
+8: function cleanText(value, max) {
+9:   return String(value || "").replace(/\u0000/g, "").trim().slice(0, max);
+10: }
+11: 
+12: function cleanImageSize(value, fallback = 1024) {
+13:   const allowed = [512, 768, 1024];
+14:   const numeric = Number(value);
+15:   return allowed.includes(numeric) ? numeric : fallback;
+16: }
+17: 
+18: router.post("/api/studio/generate", requireAuth(), async (req, res) => {
+19:   const prompt = cleanText(req.body?.prompt, 1500);
+20:   const negativePrompt = cleanText(req.body?.negativePrompt, 800);
+21:   const width = cleanImageSize(req.body?.width);
+22:   const height = cleanImageSize(req.body?.height);
+23:   const steps = Math.min(Math.max(Number(req.body?.steps) || 4, 1), 4);
+24:   if (!prompt) return res.status(400).json({ error: "Опис зображення порожній" });
+25: 
+26:   const hit = checkNSFW(prompt) || checkNSFW(negativePrompt);
+27:   if (hit) return res.status(400).json({ error: "Запит порушує правила використання", code: "NSFW" });
+28: 
+29:   try {
+30:     const url = await generateFluxImage({ prompt, negativePrompt, width, height, steps });
+31:     res.json({ ok: true, url });
+32:   } catch (e) {
+33:     const status = e.code === "NO_KEY" ? 503 : 502;
+34:     res.status(status).json({ error: e.message });
+35:   }
+36: });
+37: 
+38: /* Import a photo by pasting any public link — a direct image URL, or a page
+39:    like an Instagram post whose og:image we read (same trick link-preview
+40:    bots use). No login to any external service, no private-data scraping. */
+41: router.post("/api/studio/import", requireAuth(), async (req, res) => {
+42:   const url = cleanText(req.body?.url, 2048);
+43:   if (!url) return res.status(400).json({ error: "Встав посилання" });
+44:   try {
+45:     const result = await importImageFromUrl(url);
+46:     res.json({ ok: true, ...result });
+47:   } catch (e) {
+48:     res.status(400).json({ error: e.message });
+49:   }
+50: });
+51: 
+52: export default router;
+
+
+==========================================
+NVIDIA CONFIGURATION STATUS
+==========================================
+NVIDIA_API_KEY_IMG: FOUND
+Definitions: 1
+Key: NOT EMPTY
+NVIDIA-style prefix: YES
+Whitespace: NONE
+External environment override: NONE
+
+==========================================
+IMAGE GENERATION INTEGRATION
+==========================================
+
+CONTEXT: bot.js
+------------------------------------------
+-----
+6: 
+7: import { ensureBotUser } from "./auth.js";
+8: import { getMessages, createMessage, shapeMessage } from "./store.js";
+9: import { toText } from "./util.js";
+10: import { generateFluxImage } from "./imagegen.js";
+11: import { createLoveAiClient, getLoveAiModels, getLoveAiProvider, hasLoveAiKey } from "./loveaiProvider.js";
+12: import { publicErrorMessage, redactSensitiveText } from "./sensitiveData.js";
+13: import {
+14:   buildLoveAiAssistiveReply,
+15:   buildMusicTrackCard,
+16:   extractMusicSearchQuery,
+17:   serializeAiRichCard,
+18: } from "./public/js/app/aiRichResponseUtils.js";
+-----
+131:   const imgMatch = /^\/img(?:age)?\s+([\s\S]+)/i.exec(trimmed);
+132: 
+133:   try {
+134:     if (imgMatch) {
+135:       if (!process.env.NVIDIA_API_KEY_IMG) {
+136:         const msg = await createMessage({
+137:           conversationId, senderId: bot.id, type: "text",
+138:           content: "Генерація зображень не налаштована на сервері (немає NVIDIA_API_KEY_IMG). Але я можу допомогти словами! 😊",
+139:         });
+140:         return shapeMessage(msg);
+141:       }
+142:       const fileUrl = await generateFluxImage({ prompt: imgMatch[1] });
+143:       const msg = await createMessage({
+144:         conversationId, senderId: bot.id, type: "image",
+145:         content: imgMatch[1].trim(), fileUrl, fileName: "generated.png",
+146:       });
+147:       return shapeMessage(msg);
+148:     }
+149: 
+150:     const musicReply = await buildMusicTrackReply(trimmed);
+
+CONTEXT: server.js
+------------------------------------------
+-----
+61:   app.use(apiOnly(globalApiLimit));
+62:   app.use(apiOnly(writeOnly(writeApiLimit)));
+63:   app.use(["/auth/login", "/auth/register", "/auth/forgot", "/auth/reset"], authLimit);
+64:   app.use("/api/upload", uploadLimit);
+65:   app.use(["/api/studio", "/api/media/import", "/api/media/music/search", "/api/media/spotify/search", "/api/reels/upload", "/api/creator/ideas"], heavyActionLimit);
+66: 
+67:   const uploadDir = path.join(process.cwd(), "public", "uploads");
+68:   if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
+69: 
+70:   app.use(express.static("public"));
+71: 
+72:   app.use(authRoutes);
+73:   app.use(usersRoutes);
+-----
+109:   console.log(`\nLoveGram -> http://localhost:${PORT}`);
+110:   console.log(`Storage: ${isDbAvailable() ? "PostgreSQL" : "JSON files (./data/)"}`);
+111:   console.log(`LoveAI bot: ${loveAi.hasKey ? "connected" : "fallback mode"} via ${loveAi.label} (${loveAi.keyEnv})`);
+112:   console.log(`LoveAI models: fast=${loveAi.models.fast}, smart=${loveAi.models.smart}`);
+113:   console.log(`Image generation: ${process.env.NVIDIA_API_KEY_IMG ? "enabled" : "disabled, no NVIDIA_API_KEY_IMG"}`);
+114: }
+115: 
+116: const isCliRun = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+117: if (isCliRun) {
+118:   startFromCli().catch((err) => {
+119:     console.error(err);
+120:     process.exit(1);
+121:   });
+
+CONTEXT: public\js\api.js
+------------------------------------------
+-----
+726:   getSocialFollows: (id = "me", type = "followers") => request("GET", `/api/social/profile/${encodeURIComponent(id)}/follows?type=${encodeURIComponent(type)}`),
+727:   followUser: (id) => request("POST", `/api/social/follow/${encodeURIComponent(id)}`, {}),
+728:   creatorIdeas: (payload) => request("POST", "/api/creator/ideas", payload),
+729: 
+730:   studioGenerate: (payload) => request("POST", "/api/studio/generate", payload),
+731:   studioImport:   (url) => request("POST", "/api/studio/import", { url }),
+732:   mediaImport:    (url, options = {}) => request("POST", "/api/media/import", { url, ...options }),
+733:   musicSearch:    (query) => request("POST", "/api/media/music/search", { query }),
+734:   spotifySearch:  (query) => request("POST", "/api/media/spotify/search", { query }),
+735: };
+
+==========================================
+END OF REPORT
+==========================================

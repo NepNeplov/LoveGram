@@ -1,0 +1,17 @@
+{
+  "appId": "com.nikita.lovegram",
+  "appName": "LoveGram",
+  "webDir": "public",
+  "backgroundColor": "#07030b",
+  "zoomEnabled": false,
+  "loggingBehavior": "debug",
+  "server": {
+    "url": "http://192.168.101.123:3000",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#07030b",
+    "webContentsDebuggingEnabled": true
+  }
+}

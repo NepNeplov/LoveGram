@@ -1,0 +1,854 @@
+﻿LOVEGRAM REVIEW v2.4
+FILE: public/js/main.js
+TOTAL LINES: 8030
+
+
+==============================================
+FUNCTION: selectConversation
+LINES: 1330 - 1388
+==============================================
+
+async function selectConversation(id) {
+  clearMessageSelection(false);
+  state.activeUnreadCount = 0;
+  state.unreadDividerMessageId = null;
+  state.localUnreadConversationIds.delete(String(id));
+  saveLocalUnreadChatPrefs();
+  state.activeId = id;
+  state.replyTo = null;
+  state.editingId = null;
+  Object.assign(state, clearAttachmentDraftState());
+  $("#replyBar").classList.add("hidden");
+  $("#pinnedBar").classList.add("hidden");
+  $("#attachPreview").innerHTML = "";
+  $("#msgInput").value = "";
+
+  document.body.classList.add("chat-active"); // mobile
+  document.getElementById("app")?.classList.add("chat-active");
+
+  renderConvList();
+  $("#chatEmpty").classList.add("hidden");
+  $("#chatPane").classList.remove("hidden-mobile");
+  $("#sidebar").classList.add("chat-open");
+  $("#chatHeader").classList.remove("hidden");
+  $("#composerWrap").classList.remove("hidden");
+  const input = $("#msgInput");
+  input.value = chatDraftText(id);
+  autoGrow(input);
+  refreshSendEnabled();
+
+  try {
+    state.activeDetail = await api.getConversation(id);
+  } catch (e) { toast(e.message); return; }
+  $("#chatPane").classList.toggle("loveai-chat-mode", !!state.activeDetail.isBotChat);
+
+  const others = state.activeDetail.members.filter(m => m.id !== state.me.id);
+  state.lastReadByOthers.set(id, Math.max(0, ...others.map(m => m.lastReadAt || 0)));
+  renderConvList();
+
+  renderChatHeader();
+  renderPinnedBar();
+
+  if (!state.messagesCache.has(id)) {
+    try {
+      const msgs = await api.getMessages(id);
+      state.messagesCache.set(id, msgs);
+    } catch (e) { toast(e.message); state.messagesCache.set(id, []); }
+  }
+  renderMessages();
+  renderInfoPanel(false);
+  updateComposerSafetyState();
+
+  const c = state.conversations.get(id);
+  if (c && c.unreadCount > 0) {
+    patchConversationSummary(id, { unreadCount: 0 });
+    renderConvList();
+  }
+  api.markRead(id).catch(() => {});
+}
+
+
+==============================================
+FUNCTION: renderMessages
+LINES: 1532 - 1577
+==============================================
+
+function renderMessages({ forceBottom = false, preserveScroll = false } = {}) {
+  const wrap = $("#messages");
+  const wasNearBottom = forceBottom || (!preserveScroll && isMessagesNearBottom());
+  const previousFromBottom = wrap ? wrap.scrollHeight - wrap.scrollTop : 0;
+  const msgs = state.messagesCache.get(state.activeId) || [];
+  if (!msgs.length && state.activeDetail?.isBotChat) {
+    wrap.innerHTML = renderLoveAiChatEmptyHtml() + typingRowHtml();
+    bindLoveAiPromptActions();
+    renderMessageSelectionBar();
+    updateChatMusicPlayer();
+    finishMessageRenderScroll(wrap, { forceBottom: true });
+    return;
+  }
+  let html = "";
+  let lastDay = null;
+  const isGroup = state.activeDetail?.type === "group";
+  const membersById = new Map((state.activeDetail?.members || []).map(m => [m.id, m]));
+
+  msgs.forEach((m, i) => {
+    const day = dayLabel(m.createdAt);
+    if (day !== lastDay) { html += `<div class="date-sep">${day}</div>`; lastDay = day; }
+    if (state.unreadDividerMessageId && String(m.id) === String(state.unreadDividerMessageId)) {
+      html += `<button type="button" class="new-messages-sep" data-scroll-latest>Новые сообщения</button>`;
+    }
+    lastDay = day;
+    const prev = msgs[i - 1];
+    const next = msgs[i + 1];
+    const continuesPrev = sameMessageCluster(prev, m, dayLabel);
+    const continuesNext = sameMessageCluster(m, next, dayLabel);
+    const showAvatar = isGroup && !continuesNext && m.senderId !== state.me.id;
+    const showSender = isGroup && !continuesPrev;
+    const clusterClass = continuesPrev && continuesNext ? "cluster-mid" : continuesPrev ? "cluster-last" : continuesNext ? "cluster-first" : "cluster-single";
+    html += messageRowHtml(m, { isGroup, showAvatar, showSender, sender: membersById.get(m.senderId), clusterClass });
+  });
+
+  wrap.innerHTML = (html || `<div class="empty-hint" style="margin:auto">Нет сообщений. Напиши первым! 👋</div>`) + typingRowHtml();
+  bindMessageActions();
+  bindChatScrollActions();
+  syncMessageSelectionRows();
+  renderMessageSelectionBar();
+  finishMessageRenderScroll(wrap, { forceBottom, wasNearBottom, preserveScroll, previousFromBottom });
+  updateScrollDownButton();
+  renderChatSmartRail();
+  updateChatMusicPlayer();
+}
+
+
+==============================================
+FUNCTION: renderTypingState
+LINES: 3854 - 3859
+==============================================
+
+function renderTypingState() {
+  if (!applyTypingHeaderStatus()) renderChatHeader();
+  const nearBottom = isMessagesNearBottom();
+  renderMessages({ forceBottom: nearBottom, preserveScroll: !nearBottom });
+}
+
+
+==============================================
+FUNCTION: typingRowHtml
+LINES: 2421 - 2432
+==============================================
+
+function typingRowHtml() {
+  const label = typingLabel();
+  if (!label) return "";
+  return `
+    <div class="typing-row live-typing-row">
+      <div class="typing-dots" aria-label="${escapeHtml(label)}">
+        <span></span><span></span><span></span>
+      </div>
+      <small>${escapeHtml(label)}</small>
+    </div>`;
+}
+
+
+==============================================
+FUNCTION: typingLabel
+LINES: 2417 - 2420
+==============================================
+
+function typingLabel() {
+  return conversationTypingLabel(state.activeId, state.activeDetail);
+}
+
+
+==============================================
+FUNCTION: applyTypingHeaderStatus
+LINES: 3845 - 3853
+==============================================
+
+function applyTypingHeaderStatus() {
+  const statusEl = $("#chatHeaderStatus");
+  const label = typingLabel();
+  if (!statusEl || !label) return false;
+  statusEl.innerHTML = `<span class="header-typing-dots"><i></i><i></i><i></i></span>${escapeHtml(label)}`;
+  statusEl.className = "chat-header-status typing";
+  return true;
+}
+
+
+==============================================
+FUNCTION: showTyping
+LINES: 3860 - 3889
+==============================================
+
+function showTyping(userId, isTyping, { conversationId = state.activeId, render = true } = {}) {
+  if (!conversationId || !userId) return;
+  const convKey = String(conversationId);
+  const userKey = String(userId);
+  const timerKey = typingTimerKey(convKey, userKey);
+  clearTimeout(state.typingTimers.get(timerKey));
+  state.typingTimers.delete(timerKey);
+
+  let users = state.typingUsers.get(convKey);
+  if (!users) {
+    users = new Map();
+    state.typingUsers.set(convKey, users);
+  }
+
+  if (isTyping) {
+    users.set(userKey, typingUserSnapshot(userKey, convKey));
+    const timer = setTimeout(() => showTyping(userKey, false, { conversationId: convKey }), 5200);
+    state.typingTimers.set(timerKey, timer);
+  } else {
+    users.delete(userKey);
+    if (!users.size) state.typingUsers.delete(convKey);
+  }
+  if (render) {
+    if (String(convKey) === String(state.activeId || "")) renderTypingState();
+    renderConvList();
+  }
+}
+
+let notificationAudioContext = null;
+
+
+==============================================
+FUNCTION: renderChatHeader
+LINES: 1400 - 1443
+==============================================
+
+function renderChatHeader() {
+  const d = state.activeDetail;
+
+  if (!d || !state.activeId) return;
+
+  const entity = d.type === "direct"
+    ? otherMember()
+    : { id: d.id, title: d.title, avatarUrl: d.avatarUrl };
+  $("#chatHeaderAvatar").innerHTML = avatarHtml(entity, 38);
+
+  $("#chatHeaderName").textContent = d.isBotChat ? (d.title || entity?.displayName || "LoveAI") : (d.type === "direct" ? (entity?.displayName || entity?.username || "") : (d.title || "Група"));
+
+  const statusEl = $("#chatHeaderStatus");
+  statusEl.className = "chat-header-status";
+  if (d.type === "direct") {
+    if (!entity?.isBot && isUserBlocked(entity?.id)) statusEl.textContent = "заблокирован локально";
+    else if (entity?.isBot) statusEl.textContent = "AI-ассистент • всегда на связи";
+    else if (entity?.status === "online") { statusEl.textContent = "в сети"; statusEl.classList.add("online"); }
+    else statusEl.textContent = lastSeenLabel(entity?.lastSeen);
+  } else {
+    statusEl.textContent = `${d.members.length} участников`;
+  }
+
+  const canOpenProfile = d.type === "direct" && !d.isBotChat && !!entity?.id;
+  const peerTarget = $("#chatPeerTarget");
+  peerTarget.title = canOpenProfile ? "Открыть мини-профиль" : "Информация о чате";
+  peerTarget.setAttribute("aria-label", canOpenProfile ? `Открыть мини-профиль ${entity?.displayName || entity?.username || ""}` : "Открыть информацию о чате");
+  $("#chatSearchBtn").classList.toggle("hidden", !!d.isBotChat);
+  $("#chatMediaBtn")?.classList.toggle("hidden", !!d.isBotChat);
+  const modelToggle = $("#modelToggle");
+  $$(".ai-chat-action").forEach(btn => btn.classList.toggle("hidden", !d.isBotChat));
+  $("#aiHeaderMenu")?.classList.add("hidden");
+  if (d.isBotChat) {
+    modelToggle.classList.remove("hidden");
+    $$(".model-toggle button", modelToggle).forEach(b => b.classList.toggle("active", b.dataset.mode === (d.botModel || "smart")));
+    $("#studioShortcut").classList.remove("hidden");
+  } else {
+    modelToggle.classList.add("hidden");
+    $("#studioShortcut").classList.add("hidden");
+  }
+  applyTypingHeaderStatus();
+  renderChatSmartRail();
+}
+
+
+==============================================
+FUNCTION: appendOrUpdateMessage
+LINES: 3792 - 3804
+==============================================
+
+function appendOrUpdateMessage(m, { forceBottom = false, preserveScroll = false } = {}) {
+  const arr = state.messagesCache.get(m.conversationId) || [];
+  if (arr.some(x => x.id === m.id)) return;
+  arr.push(m);
+  state.messagesCache.set(m.conversationId, arr);
+  if (m.conversationId === state.activeId) {
+    renderMessages({
+      forceBottom: forceBottom || String(m.senderId) === String(state.me.id),
+      preserveScroll,
+    });
+  }
+}
+
+
+==============================================
+FUNCTION: applyMessageUpdate
+LINES: 3805 - 3828
+==============================================
+
+function applyMessageUpdate(m) {
+  if (!m) return;
+  const arr = state.messagesCache.get(m.conversationId);
+  if (arr) {
+    const idx = arr.findIndex(x => x.id === m.id);
+    if (idx >= 0) arr[idx] = m; else arr.push(m);
+  }
+  if (m.conversationId === state.activeId) renderMessages({ preserveScroll: true });
+  if (state.activeDetail?.pinnedMessage?.id === m.id) {
+    state.activeDetail.pinnedMessage = m.deleted ? null : m;
+    renderPinnedBar();
+  }
+  const c = state.conversations.get(m.conversationId);
+  if (c?.lastMessage?.id === m.id) {
+    const lastMessage = { id: m.id, senderId: m.senderId, type: m.type, content: m.content, fileName: m.fileName, deleted: !!m.deleted, createdAt: m.createdAt };
+    patchConversationSummary(m.conversationId, {
+      lastMessage,
+      lastMessageSender: conversationMessageSender(m.conversationId, m),
+      lastMessageSenderName: conversationMessageSenderName(m.conversationId, m),
+    });
+    renderConvList();
+  }
+}
+
+
+==============================================
+FUNCTION: findMessage
+LINES: 2433 - 2436
+==============================================
+
+function findMessage(id) {
+  return (state.messagesCache.get(state.activeId) || []).find(m => String(m.id) === String(id));
+}
+
+
+==============================================
+FUNCTION: wireSocketEvents
+LINES: 3664 - 3733
+==============================================
+
+function wireSocketEvents() {
+  socket.on("message:new", (msg) => {
+    const m = msg.message;
+    addMessageNotification(m);
+    if (m.conversationId === state.activeId) {
+      const mine = String(m.senderId) === String(state.me.id);
+      const nearBottom = isMessagesNearBottom();
+      if (!mine) {
+        showTyping(m.senderId, false, { conversationId: m.conversationId, render: false });
+        renderChatHeader();
+      }
+      if (!mine && !nearBottom) {
+        state.activeUnreadCount += 1;
+        if (!state.unreadDividerMessageId) state.unreadDividerMessageId = m.id;
+      }
+      appendOrUpdateMessage(m, { forceBottom: mine || nearBottom, preserveScroll: !mine && !nearBottom });
+      if (!mine && nearBottom) api.markRead(state.activeId).catch(() => {});
+    } else {
+      if (m.senderId !== state.me.id && !isConversationMuted(m.conversationId)) notifySound();
+    }
+    bumpConversation(m.conversationId, m, m.conversationId === state.activeId);
+  });
+
+  socket.on("message:edit", (msg) => applyMessageUpdate(msg.message));
+  socket.on("message:delete", (msg) => applyMessageUpdate(msg.message));
+  socket.on("message:reaction", (msg) => applyMessageUpdate(msg.message));
+  socket.on("conversation:pin", (msg) => {
+    if (msg.conversationId !== state.activeId || !state.activeDetail) return;
+    state.activeDetail.pinnedMessage = msg.pinnedMessage || null;
+    renderPinnedBar();
+  });
+
+  socket.on("typing", (msg) => {
+    if (msg.userId === state.me.id) return;
+    showTyping(msg.userId, msg.isTyping, { conversationId: msg.conversationId });
+  });
+
+  socket.on("presence", (msg) => {
+    const conv = [...state.conversations.values()].find(c => c.otherUser?.id === msg.userId);
+    if (conv) { conv.otherUser.status = msg.status; conv.otherUser.lastSeen = msg.lastSeen; renderConvList(); }
+    if (state.activeDetail && otherMember()?.id === msg.userId) {
+      otherMember().status = msg.status;
+      otherMember().lastSeen = msg.lastSeen;
+      renderChatHeader();
+    }
+  });
+
+  socket.on("read", (msg) => {
+    const cur = state.lastReadByOthers.get(msg.conversationId) || 0;
+    state.lastReadByOthers.set(msg.conversationId, Math.max(cur, msg.at));
+    if (msg.conversationId === state.activeId) renderMessages();
+    renderConvList();
+    refreshChatsSurface();
+  });
+
+  socket.on("conversation:new", () => reloadConversationsSilently());
+  socket.on("conversation:delete", (msg) => {
+    removeConversationEverywhere(msg.conversationId);
+  });
+  socket.on("member:added", () => reloadConversationsSilently());
+  socket.on("member:removed", (msg) => {
+    if (msg.userId === state.me.id) {
+      state.conversations.delete(msg.conversationId);
+      if (state.activeId === msg.conversationId) { state.activeId = null; showEmptyChat(); }
+      renderConvList();
+    } else reloadConversationsSilently();
+  });
+  socket.on("conversation:update", () => reloadConversationsSilently());
+}
+
+
+==============================================
+FUNCTION: reloadConversationsSilently
+LINES: 3734 - 3752
+==============================================
+
+async function reloadConversationsSilently() {
+  try {
+    const convs = await api.getConversations();
+    const openId = state.activeId;
+    state.conversations.clear();
+    convs.forEach(c => state.conversations.set(c.id, c));
+    if (openId) patchConversationSummary(openId, { unreadCount: 0 });
+    renderConvList();
+    if (openId === state.activeId && openId) {
+      state.activeDetail = await api.getConversation(openId).catch(() => state.activeDetail);
+      $("#chatPane").classList.toggle("loveai-chat-mode", !!state.activeDetail?.isBotChat);
+      renderChatHeader();
+      renderPinnedBar();
+      renderInfoPanel(false);
+      updateComposerSafetyState();
+    }
+  } catch (_) {}
+}
+
+
+==============================================
+FUNCTION: refreshGestureView
+LINES: 3446 - 3478
+==============================================
+
+async function refreshGestureView() {
+  haptic(16);
+  try {
+    if (state.activeId && document.body.classList.contains("chat-active")) {
+      state.activeDetail = await api.getConversation(state.activeId).catch(() => state.activeDetail);
+      const messages = await api.getMessages(state.activeId);
+      state.messagesCache.set(state.activeId, messages);
+      $("#chatPane").classList.toggle("loveai-chat-mode", !!state.activeDetail?.isBotChat);
+      renderChatHeader();
+      renderPinnedBar();
+      renderMessages();
+      renderInfoPanel(false);
+      await reloadConversationsSilently();
+      toast("Чат обновлён");
+      return;
+    }
+    if (document.getElementById("app")?.classList.contains("universe-chat-view")) {
+      await reloadConversationsSilently();
+      toast("Чаты обновлены");
+      return;
+    }
+    if (!$("#loveSurface")?.classList.contains("hidden") && loveRouter.currentScreen) {
+      renderLoveScreen(loveRouter.currentScreen, { noPush: true });
+      toast("Страница обновлена");
+      return;
+    }
+    setupLoveUniverse();
+    toast("Обновлено");
+  } catch (error) {
+    toast(error.message || "Не удалось обновить");
+  }
+}
+
+
+==============================================
+FUNCTION: showEmptyChat
+LINES: 4456 - 4483
+==============================================
+
+function showEmptyChat() {
+  clearMessageSelection();
+  state.activeUnreadCount = 0;
+  state.unreadDividerMessageId = null;
+  updateScrollDownButton();
+  $("#chatPane").classList.remove("loveai-chat-mode");
+  $("#chatHeader").classList.add("hidden");
+  $("#chatSmartRail")?.classList.add("hidden");
+  $("#pinnedBar").classList.add("hidden");
+  hideChatMusicPlayer();
+  $("#composerWrap").classList.add("hidden");
+  $("#messages").innerHTML = "";
+  $("#chatEmpty").classList.remove("hidden");
+  $("#infoPanel").classList.add("hidden");
+  document.body.classList.remove("chat-active");
+  document.getElementById("app")?.classList.remove("chat-active");
+  $("#sidebar").classList.remove("chat-open");
+  $("#chatPane").classList.add("hidden-mobile");
+}
+
+/* ══════════════════════════════════════
+   USER SEARCH / NEW CHAT
+══════════════════════════════════════ */
+let searchDebounce = null;
+let profileSearchDebounce = null;
+let profileSuggestionsCache = null;
+let profileSuggestionsPromise = null;
+let profileSearchRun = 0;
+
+==============================================
+FUNCTION: isMessagesNearBottom
+LINES: 2328 - 2333
+==============================================
+
+function isMessagesNearBottom(threshold = 96) {
+  const wrap = $("#messages");
+  if (!wrap) return true;
+  return (wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight) <= threshold;
+}
+
+
+==============================================
+FUNCTION: scrollToBottom
+LINES: 2349 - 2356
+==============================================
+
+function scrollToBottom() {
+  const wrap = $("#messages");
+  if (!wrap) return;
+  wrap.scrollTop = wrap.scrollHeight;
+  clearActiveUnreadMessages();
+  updateScrollDownButton();
+}
+
+
+==============================================
+FUNCTION: bumpConversation
+LINES: 3775 - 3791
+==============================================
+
+function bumpConversation(convId, m, isActive) {
+  const c = state.conversations.get(convId);
+  if (!c) { reloadConversationsSilently(); return; }
+  const lastMessage = { id: m.id, senderId: m.senderId, type: m.type, content: m.content, fileName: m.fileName, deleted: !!m.deleted, createdAt: m.createdAt };
+  const lastMessageSender = conversationMessageSender(convId, m);
+  const lastMessageSenderName = conversationMessageSenderName(convId, m);
+  const mine = String(m.senderId) === String(state.me.id);
+  patchConversationSummary(convId, {
+    lastMessage,
+    lastMessageSender,
+    lastMessageSenderName,
+    updatedAt: m.createdAt,
+    unreadCount: isActive || mine ? 0 : (c.unreadCount || 0) + 1,
+  });
+  renderConvList();
+}
+
+
+==============================================
+FUNCTION: renderConvList
+LINES: 760 - 800
+==============================================
+
+function renderConvList() {
+  const wrap = $("#convList");
+  renderChatFilterTabs();
+  const list = sortedConversations();
+  if (!list.length) {
+    wrap.innerHTML = chatEmptyHintHtml();
+    return;
+  }
+  wrap.innerHTML = list.map(c => {
+    if (state.chatFilter === "hidden") return hiddenConvRowHtml(c);
+    if (state.chatFilter === "archive") return archivedConvRowHtml(c);
+    return convRowHtml(c);
+  }).join("");
+  $$(".conv-row", wrap).forEach(row => {
+    row.addEventListener("click", (event) => {
+      if (row.dataset.contextPressed === "1") {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      selectConversation(row.dataset.id);
+    });
+  });
+  $$("[data-restore-conv]", wrap).forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      restoreConversationLocally(button.dataset.restoreConv);
+    });
+  });
+  $$("[data-unarchive-conv]", wrap).forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      unarchiveConversationLocally(button.dataset.unarchiveConv);
+    });
+  });
+  bindConversationRowContextActions(wrap);
+  bindConversationMenus(wrap);
+}
+
+
+==============================================
+FUNCTION: updateComposerSafetyState
+LINES: 660 - 671
+==============================================
+
+function updateComposerSafetyState() {
+  const input = $("#msgInput");
+  const blocked = isActiveChatBlocked();
+  if (input) {
+    input.disabled = blocked;
+    input.placeholder = blocked ? "Пользователь заблокирован локально" : "Напишите сообщение...";
+  }
+  $("#voiceInputBtn")?.toggleAttribute("disabled", blocked);
+  $("#attachBtn")?.classList.toggle("disabled", blocked);
+  refreshSendEnabled();
+}
+
+
+==============================================
+FUNCTION: sendCurrentMessage
+LINES: 2765 - 2770
+==============================================
+
+function sendCurrentMessage() {
+  return getMessageSendController().sendCurrent();
+}
+
+let attachmentDraftController = null;
+
+
+==============================================
+ADDITIONAL CONTEXT
+==============================================
+
+SEARCH: input\._stopT
+
+5038:     if (state.activeId && !state.editingId) {
+5039:       setChatDraft(state.activeId, input.value);
+5040:       socket.sendTyping(state.activeId, true);
+5041:       clearTimeout(input._stopT);
+5042:       input._stopT = setTimeout(() => socket.sendTyping(state.activeId, false), 2000);
+5043:     }
+5044:   });
+-----
+5039:       setChatDraft(state.activeId, input.value);
+5040:       socket.sendTyping(state.activeId, true);
+5041:       clearTimeout(input._stopT);
+5042:       input._stopT = setTimeout(() => socket.sendTyping(state.activeId, false), 2000);
+5043:     }
+5044:   });
+5045:   input.addEventListener("keydown", (e) => {
+-----
+
+SEARCH: socket\.sendTyping\(
+
+5037:     refreshSendEnabled();
+5038:     if (state.activeId && !state.editingId) {
+5039:       setChatDraft(state.activeId, input.value);
+5040:       socket.sendTyping(state.activeId, true);
+5041:       clearTimeout(input._stopT);
+5042:       input._stopT = setTimeout(() => socket.sendTyping(state.activeId, false), 2000);
+5043:     }
+-----
+5039:       setChatDraft(state.activeId, input.value);
+5040:       socket.sendTyping(state.activeId, true);
+5041:       clearTimeout(input._stopT);
+5042:       input._stopT = setTimeout(() => socket.sendTyping(state.activeId, false), 2000);
+5043:     }
+5044:   });
+5045:   input.addEventListener("keydown", (e) => {
+-----
+
+SEARCH: state\.activeId\s*=(?!=)
+
+1333:   state.unreadDividerMessageId = null;
+1334:   state.localUnreadConversationIds.delete(String(id));
+1335:   saveLocalUnreadChatPrefs();
+1336:   state.activeId = id;
+1337:   state.replyTo = null;
+1338:   state.editingId = null;
+1339:   Object.assign(state, clearAttachmentDraftState());
+-----
+3724:   socket.on("member:removed", (msg) => {
+3725:     if (msg.userId === state.me.id) {
+3726:       state.conversations.delete(msg.conversationId);
+3727:       if (state.activeId === msg.conversationId) { state.activeId = null; showEmptyChat(); }
+3728:       renderConvList();
+3729:     } else reloadConversationsSilently();
+3730:   });
+-----
+4289:   });
+4290:   $("#btnDeleteChat")?.addEventListener("click", () => {
+4291:     state.conversations.delete(d.id);
+4292:     if (state.activeId === d.id) { state.activeId = null; showEmptyChat(); }
+4293:     renderConvList();
+4294:     toast("Прибрано зі списку (сервер зберігає історію)");
+4295:   });
+-----
+4369:     if (deletingActive && next) {
+4370:       await selectConversation(next.id);
+4371:     } else if (deletingActive) {
+4372:       state.activeId = null;
+4373:       state.activeDetail = null;
+4374:       showEmptyChat();
+4375:       renderLoveScreen("ai", { noPush: true });
+-----
+4392:       const next = sortedConversations().find(c => c.isBotChat && !c.archivedAt && c.id !== id);
+4393:       if (next) await selectConversation(next.id);
+4394:       else {
+4395:         state.activeId = null;
+4396:         state.activeDetail = null;
+4397:         showEmptyChat();
+4398:         renderLoveScreen("ai", { noPush: true });
+-----
+4447:   try {
+4448:     await api.leaveConversation(state.activeId);
+4449:     state.conversations.delete(state.activeId);
+4450:     state.activeId = null;
+4451:     showEmptyChat();
+4452:     renderConvList();
+4453:   } catch (e) { toast(e.message); }
+-----
+
+SEARCH: state\.activeDetail\s*=(?!=)
+
+1357:   refreshSendEnabled();
+1358: 
+1359:   try {
+1360:     state.activeDetail = await api.getConversation(id);
+1361:   } catch (e) { toast(e.message); return; }
+1362:   $("#chatPane").classList.toggle("loveai-chat-mode", !!state.activeDetail.isBotChat);
+1363: 
+-----
+3447:   haptic(16);
+3448:   try {
+3449:     if (state.activeId && document.body.classList.contains("chat-active")) {
+3450:       state.activeDetail = await api.getConversation(state.activeId).catch(() => state.activeDetail);
+3451:       const messages = await api.getMessages(state.activeId);
+3452:       state.messagesCache.set(state.activeId, messages);
+3453:       $("#chatPane").classList.toggle("loveai-chat-mode", !!state.activeDetail?.isBotChat);
+-----
+3740:     if (openId) patchConversationSummary(openId, { unreadCount: 0 });
+3741:     renderConvList();
+3742:     if (openId === state.activeId && openId) {
+3743:       state.activeDetail = await api.getConversation(openId).catch(() => state.activeDetail);
+3744:       $("#chatPane").classList.toggle("loveai-chat-mode", !!state.activeDetail?.isBotChat);
+3745:       renderChatHeader();
+3746:       renderPinnedBar();
+-----
+4370:       await selectConversation(next.id);
+4371:     } else if (deletingActive) {
+4372:       state.activeId = null;
+4373:       state.activeDetail = null;
+4374:       showEmptyChat();
+4375:       renderLoveScreen("ai", { noPush: true });
+4376:     }
+-----
+4393:       if (next) await selectConversation(next.id);
+4394:       else {
+4395:         state.activeId = null;
+4396:         state.activeDetail = null;
+4397:         showEmptyChat();
+4398:         renderLoveScreen("ai", { noPush: true });
+4399:       }
+-----
+
+SEARCH: state\.messagesCache\.(set|delete|clear)\(
+
+743:     confirmText: "Очистить",
+744:     danger: true,
+745:   }))) return;
+746:   state.messagesCache.set(state.activeId, []);
+747:   renderMessages();
+748:   refreshVisibleInfoPanel();
+749:   toast("История очищена локально");
+-----
+1371:   if (!state.messagesCache.has(id)) {
+1372:     try {
+1373:       const msgs = await api.getMessages(id);
+1374:       state.messagesCache.set(id, msgs);
+1375:     } catch (e) { toast(e.message); state.messagesCache.set(id, []); }
+1376:   }
+1377:   renderMessages();
+-----
+1372:     try {
+1373:       const msgs = await api.getMessages(id);
+1374:       state.messagesCache.set(id, msgs);
+1375:     } catch (e) { toast(e.message); state.messagesCache.set(id, []); }
+1376:   }
+1377:   renderMessages();
+1378:   renderInfoPanel(false);
+-----
+3449:     if (state.activeId && document.body.classList.contains("chat-active")) {
+3450:       state.activeDetail = await api.getConversation(state.activeId).catch(() => state.activeDetail);
+3451:       const messages = await api.getMessages(state.activeId);
+3452:       state.messagesCache.set(state.activeId, messages);
+3453:       $("#chatPane").classList.toggle("loveai-chat-mode", !!state.activeDetail?.isBotChat);
+3454:       renderChatHeader();
+3455:       renderPinnedBar();
+-----
+3793:   const arr = state.messagesCache.get(m.conversationId) || [];
+3794:   if (arr.some(x => x.id === m.id)) return;
+3795:   arr.push(m);
+3796:   state.messagesCache.set(m.conversationId, arr);
+3797:   if (m.conversationId === state.activeId) {
+3798:     renderMessages({
+3799:       forceBottom: forceBottom || String(m.senderId) === String(state.me.id),
+-----
+4364:   try {
+4365:     await api.deleteConversation(id);
+4366:     state.conversations.delete(id);
+4367:     state.messagesCache.delete(id);
+4368:     const next = sortedConversations().find(c => c.isBotChat && c.id !== id);
+4369:     if (deletingActive && next) {
+4370:       await selectConversation(next.id);
+-----
+
+SEARCH: typingTimers
+
+257:   activeUnreadCount: 0,
+258:   unreadDividerMessageId: null,
+259:   typingUsers: new Map(),
+260:   typingTimers: new Map(),
+261:   musicPlayer: defaultMusicPlayerState(),
+262:   appSettings: { ...defaultSettings },
+263: };
+-----
+3862:   const convKey = String(conversationId);
+3863:   const userKey = String(userId);
+3864:   const timerKey = typingTimerKey(convKey, userKey);
+3865:   clearTimeout(state.typingTimers.get(timerKey));
+3866:   state.typingTimers.delete(timerKey);
+3867: 
+3868:   let users = state.typingUsers.get(convKey);
+-----
+3863:   const userKey = String(userId);
+3864:   const timerKey = typingTimerKey(convKey, userKey);
+3865:   clearTimeout(state.typingTimers.get(timerKey));
+3866:   state.typingTimers.delete(timerKey);
+3867: 
+3868:   let users = state.typingUsers.get(convKey);
+3869:   if (!users) {
+-----
+3874:   if (isTyping) {
+3875:     users.set(userKey, typingUserSnapshot(userKey, convKey));
+3876:     const timer = setTimeout(() => showTyping(userKey, false, { conversationId: convKey }), 5200);
+3877:     state.typingTimers.set(timerKey, timer);
+3878:   } else {
+3879:     users.delete(userKey);
+3880:     if (!users.size) state.typingUsers.delete(convKey);
+-----
+
+SEARCH: live-typing-row
+
+2422:   const label = typingLabel();
+2423:   if (!label) return "";
+2424:   return `
+2425:     <div class="typing-row live-typing-row">
+2426:       <div class="typing-dots" aria-label="${escapeHtml(label)}">
+2427:         <span></span><span></span><span></span>
+2428:       </div>
+-----

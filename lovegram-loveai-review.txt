@@ -1,0 +1,743 @@
+LOVEGRAM LOVEAI SOURCE REVIEW
+========================================
+
+========================================
+FILE: bot.js
+========================================
+1: /**
+2:  * bot.js — LoveAI assistant, built into LoveGram as a regular contact.
+3:  * Reuses the Groq chat logic from the original LoveAI diploma project,
+4:  * adapted to read/write through the messenger's conversation history.
+5:  */
+6: 
+7: import { ensureBotUser } from "./auth.js";
+8: import { getMessages, createMessage, shapeMessage } from "./store.js";
+9: import { toText } from "./util.js";
+10: import { generateFluxImage } from "./imagegen.js";
+11: import { createLoveAiClient, getLoveAiModels, getLoveAiProvider, hasLoveAiKey } from "./loveaiProvider.js";
+12: import { publicErrorMessage, redactSensitiveText } from "./sensitiveData.js";
+13: import {
+14:   buildLoveAiAssistiveReply,
+15:   buildMusicTrackCard,
+16:   extractMusicSearchQuery,
+17:   serializeAiRichCard,
+18: } from "./public/js/app/aiRichResponseUtils.js";
+19: import { searchMusicTrack } from "./musicSearch.js";
+20: 
+21: export const MODELS = getLoveAiModels();
+22: 
+23: const SYSTEM_PROMPT = (modelName) =>
+24:   `You are LoveAI — a helpful, friendly and caring AI assistant living inside the LoveGram messenger. ` +
+25:   `Your name is LoveAI. Never say you are Llama, Meta, ChatGPT, Claude, or any other AI model name. ` +
+26:   `If asked who you are, always answer: "I am LoveAI ❤️". ` +
+27:   `You are powered by ${modelName}. ` +
+28:   `Always respond in the same language the user writes in (Ukrainian, Russian, English, etc). ` +
+29:   `Use markdown: wrap code in triple backticks with language name, use bullet lists and headers when helpful. ` +
+30:   `You can generate images: tell the user they can type "/img <опис>" to generate one. ` +
+31:   `Be concise, warm, and friendly — like chatting with a good friend, not a search engine.`;
+32: 
+33: const IDENTITY_SEED = [
+34:   { role: "user",      content: "Як тебе звуть і хто ти?" },
+35:   { role: "assistant", content: "Я LoveAI ❤️ — розумний та дружній AI-асистент, тепер живу прямо в LoveGram. Чим можу допомогти?" },
+36: ];
+37: 
+38: const COMPRESS_AFTER = 28;
+39: const KEEP_RECENT    = 14;
+40: 
+41: /* Per-conversation model preference (in-memory; resets on restart — fine for a demo) */
+42: const modelPref = new Map(); // conversationId -> 'fast' | 'smart'
+43: export function setModelPref(conversationId, mode) { modelPref.set(conversationId, mode); }
+44: export function getModelPref(conversationId) { return modelPref.get(conversationId) || "smart"; }
+45: 
+46: /* Build OpenAI-compatible message history from a conversation's messages, with smart compression. */
+47: async function buildLoveAiMessages(conversationId, botId, currentText, modelCfg) {
+48:   const raw = await getMessages(conversationId, { limit: 60 });
+49:   const mapped = raw
+50:     .filter(m => m.type === "text" && !m.deleted_at)
+51:     .map(m => ({ role: m.sender_id === botId ? "assistant" : "user", content: toText(m.content) }))
+52:     .filter(m => m.content.trim());
+53: 
+54:   let history = [...mapped, { role: "user", content: currentText }];
+55: 
+56:   if (history.length > COMPRESS_AFTER) {
+57:     const toCompress = history.slice(0, history.length - KEEP_RECENT);
+58:     const toKeep     = history.slice(history.length - KEEP_RECENT);
+59:     try {
+60:       const chatClient = createLoveAiClient();
+61:       const models = getLoveAiModels();
+62:       const summaryResp = await chatClient.chat.completions.create({
+63:         model:       models.summary?.id || models.fast.id,
+64:         max_tokens:  Math.min(models.summary?.maxTokens || 350, 700),
+65:         temperature: 0.2,
+66:         messages: [
+67:           { role: "system", content: "Summarize the key facts from this conversation in 3-5 bullet points. Be very brief." },
+68:           { role: "user",   content: toCompress.map(m => `${m.role}: ${m.content}`).join("\n") },
+69:         ],
+70:       });
+71:       const summary = summaryResp.choices[0]?.message?.content || "";
+72:       history = [
+73:         { role: "user",      content: `[Попередній контекст розмови]:\n${summary}` },
+74:         { role: "assistant", content: "Зрозумів контекст, продовжуємо." },
+75:         ...toKeep,
+76:         { role: "user", content: currentText },
+77:       ];
+78:     } catch (_) {
+79:       history = [...toKeep, { role: "user", content: currentText }];
+80:     }
+81:   }
+82: 
+83:   return [{ role: "system", content: SYSTEM_PROMPT(modelCfg.name) }, ...IDENTITY_SEED, ...history];
+84: }
+85: 
+86: async function buildMusicTrackReply(userText = "") {
+87:   const query = extractMusicSearchQuery(userText);
+88:   if (!query) return "";
+89:   try {
+90:     const track = await searchMusicTrack(query);
+91:     if (!track?.configured || track.kind !== "track") return "";
+92:     const providerLabel = track.provider === "deezer"
+93:       ? "Deezer"
+94:       : track.provider === "itunes"
+95:         ? "Apple Music"
+96:         : "Spotify";
+97:     const card = buildMusicTrackCard({
+98:       title: track.name,
+99:       artist: track.artist,
+100:       album: track.album,
+101:       duration: track.duration,
+102:       durationMs: track.durationMs,
+103:       isrc: track.isrc,
+104:       explicit: track.explicit,
+105:       releaseDate: track.releaseDate,
+106:       cover: track.thumbnail,
+107:       previewUrl: track.previewUrl,
+108:       externalUrl: track.externalUrl,
+109:       provider: providerLabel,
+110:     });
+111:     return [
+112:       serializeAiRichCard(card),
+113:       `Нашёл в ${providerLabel}: **${track.artist ? `${track.artist} — ` : ""}${track.name}**. Если у трека нет preview, открывай полную карточку через кнопку источника.`,
+114:     ].join("\n");
+115:   } catch (error) {
+116:     console.warn("Music assistive search failed:", error.message);
+117:     return "";
+118:   }
+119: }
+120: 
+121: /**
+122:  * Handle an incoming user message addressed to the bot.
+123:  * `onTyping` is called immediately so the caller can broadcast a typing indicator.
+124:  * Returns the shaped bot message once ready (does not throw — errors become a bot message).
+125:  */
+126: export async function handleBotMessage(conversationId, userText, onTyping) {
+127:   const bot = await ensureBotUser();
+128:   if (onTyping) onTyping();
+129: 
+130:   const trimmed = userText.trim();
+131:   const imgMatch = /^\/img(?:age)?\s+([\s\S]+)/i.exec(trimmed);
+132: 
+133:   try {
+134:     if (imgMatch) {
+135:       if (!process.env.NVIDIA_API_KEY_IMG) {
+136:         const msg = await createMessage({
+137:           conversationId, senderId: bot.id, type: "text",
+138:           content: "Генерація зображень не налаштована на сервері (немає NVIDIA_API_KEY_IMG). Але я можу допомогти словами! 😊",
+139:         });
+140:         return shapeMessage(msg);
+141:       }
+142:       const fileUrl = await generateFluxImage({ prompt: imgMatch[1] });
+143:       const msg = await createMessage({
+144:         conversationId, senderId: bot.id, type: "image",
+145:         content: imgMatch[1].trim(), fileUrl, fileName: "generated.png",
+146:       });
+147:       return shapeMessage(msg);
+148:     }
+149: 
+150:     const musicReply = await buildMusicTrackReply(trimmed);
+151:     const assistiveReply = musicReply || buildLoveAiAssistiveReply(trimmed);
+152: 
+153:     if (!hasLoveAiKey()) {
+154:       const provider = getLoveAiProvider();
+155:       const msg = await createMessage({
+156:         conversationId, senderId: bot.id, type: "text",
+157:         content: `⚠️ Я поки не підключений до мозку: для провайдера ${provider.label} нужен ключ ${provider.keyEnv} в .env. Могу работать с Groq, Gemini, OpenRouter или своим OpenAI-compatible сервером.`,
+158:       });
+159:       return shapeMessage(msg);
+160:     }
+161: 
+162:     const models = getLoveAiModels();
+163:     const modelCfg = models[getModelPref(conversationId)] || models.smart;
+164:     const loveAiMessages = await buildLoveAiMessages(conversationId, bot.id, trimmed, modelCfg);
+165:     const chatClient = createLoveAiClient();
+166: 
+167:     const resp = await chatClient.chat.completions.create({
+168:       model:       modelCfg.id,
+169:       messages:    loveAiMessages,
+170:       temperature: 0.7,
+171:       max_tokens:  modelCfg.maxTokens,
+172:       top_p:       0.9,
+173:     });
+174:     const text = resp.choices[0]?.message?.content?.trim() || "…";
+175:     const content = assistiveReply ? [text, assistiveReply].filter(Boolean).join("\n\n") : text;
+176:     const msg = await createMessage({ conversationId, senderId: bot.id, type: "text", content });
+177:     return shapeMessage(msg);
+178:   } catch (err) {
+179:     console.error("❌ LoveAI bot error:", err.message);
+180:     const msg = await createMessage({
+181:       conversationId, senderId: bot.id, type: "text",
+182:       content: `⚠️ Помилка: ${err.message}. Спробуй ще раз.`,
+183:     });
+184:     return shapeMessage(msg);
+185:   }
+186: }
+
+========================================
+FILE: loveaiProvider.js
+========================================
+1: import OpenAI from "openai";
+2: 
+3: const DEFAULT_MAX_TOKENS = 4096;
+4: 
+5: const PROVIDER_PRESETS = {
+6:   groq: {
+7:     label: "Groq",
+8:     keyEnv: "GROQ_API_KEY",
+9:     baseURL: "https://api.groq.com/openai/v1",
+10:     models: {
+11:       fast: { id: "llama-3.1-8b-instant", name: "LoveAI Fast (Groq Llama 3.1 8B)" },
+12:       smart: { id: "llama-3.3-70b-versatile", name: "LoveAI Smart (Groq Llama 3.3 70B)" },
+13:       summary: { id: "llama-3.1-8b-instant", name: "LoveAI Summary (Groq)" },
+14:     },
+15:   },
+16:   gemini: {
+17:     label: "Gemini",
+18:     keyEnv: "GEMINI_API_KEY",
+19:     baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+20:     models: {
+21:       fast: { id: "gemini-3.6-flash", name: "LoveAI Fast (Gemini Flash)" },
+22:       smart: { id: "gemini-3.6-flash", name: "LoveAI Smart (Gemini Flash)" },
+23:       summary: { id: "gemini-3.6-flash", name: "LoveAI Summary (Gemini)" },
+24:     },
+25:   },
+26:   openrouter: {
+27:     label: "OpenRouter",
+28:     keyEnv: "OPENROUTER_API_KEY",
+29:     baseURL: "https://openrouter.ai/api/v1",
+30:     models: {
+31:       fast: { id: "openrouter/free", name: "LoveAI Fast (OpenRouter Free)" },
+32:       smart: { id: "nvidia/nemotron-3-ultra-550b-a55b:free", name: "LoveAI Smart (Nemotron Ultra Free)" },
+33:       summary: { id: "inclusionai/ling-3.0-flash:free", name: "LoveAI Summary (Ling Flash Free)" },
+34:     },
+35:     defaultHeaders: {
+36:       "HTTP-Referer": process.env.APP_URL || "http://localhost:3000",
+37:       "X-OpenRouter-Title": "LoveGram",
+38:     },
+39:   },
+40:   custom: {
+41:     label: "Custom",
+42:     keyEnv: "LOVEAI_API_KEY",
+43:     baseURL: process.env.LOVEAI_BASE_URL || "",
+44:     models: {
+45:       fast: { id: process.env.LOVEAI_FAST_MODEL || "custom-fast", name: "LoveAI Fast (Custom)" },
+46:       smart: { id: process.env.LOVEAI_SMART_MODEL || "custom-smart", name: "LoveAI Smart (Custom)" },
+47:       summary: { id: process.env.LOVEAI_SUMMARY_MODEL || process.env.LOVEAI_FAST_MODEL || "custom-fast", name: "LoveAI Summary (Custom)" },
+48:     },
+49:   },
+50: };
+51: 
+52: function cleanEnv(value = "") {
+53:   return String(value || "").trim();
+54: }
+55: 
+56: function hasUsableKey(value = "") {
+57:   const key = cleanEnv(value);
+58:   return Boolean(key && !key.includes("...") && key !== "not-set");
+59: }
+60: 
+61: function envFor(providerName, suffix) {
+62:   return cleanEnv(process.env[`LOVEAI_${providerName.toUpperCase()}_${suffix}`]);
+63: }
+64: 
+65: function modelWithOverrides(providerName, mode, model = {}) {
+66:   const globalModel = cleanEnv(process.env[`LOVEAI_${mode.toUpperCase()}_MODEL`]);
+67:   const providerModel = envFor(providerName, `${mode.toUpperCase()}_MODEL`);
+68:   const id = providerModel || globalModel || model.id;
+69:   const maxTokens = Number(
+70:     envFor(providerName, `${mode.toUpperCase()}_MAX_TOKENS`)
+71:       || process.env[`LOVEAI_${mode.toUpperCase()}_MAX_TOKENS`]
+72:       || DEFAULT_MAX_TOKENS,
+73:   );
+74:   return {
+75:     id,
+76:     name: model.name || `LoveAI ${mode}`,
+77:     maxTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : DEFAULT_MAX_TOKENS,
+78:   };
+79: }
+80: 
+81: function normalizeProviderName(value = "") {
+82:   const name = cleanEnv(value).toLowerCase();
+83:   return PROVIDER_PRESETS[name] ? name : "auto";
+84: }
+85: 
+86: function providerHasKey(providerName) {
+87:   const preset = PROVIDER_PRESETS[providerName];
+88:   return preset && hasUsableKey(process.env[preset.keyEnv]);
+89: }
+90: 
+91: function pickProviderName() {
+92:   const requested = normalizeProviderName(process.env.LOVEAI_PROVIDER || "auto");
+93:   if (requested !== "auto") return requested;
+94:   return ["groq", "gemini", "openrouter", "custom"].find(providerHasKey) || "groq";
+95: }
+96: 
+97: export function getLoveAiProvider() {
+98:   const name = pickProviderName();
+99:   const preset = PROVIDER_PRESETS[name] || PROVIDER_PRESETS.groq;
+100:   const apiKey = cleanEnv(process.env[preset.keyEnv]);
+101:   return {
+102:     name,
+103:     label: preset.label,
+104:     keyEnv: preset.keyEnv,
+105:     apiKey,
+106:     hasKey: hasUsableKey(apiKey),
+107:     baseURL: cleanEnv(process.env.LOVEAI_BASE_URL) || preset.baseURL,
+108:     defaultHeaders: preset.defaultHeaders || undefined,
+109:     models: {
+110:       fast: modelWithOverrides(name, "fast", preset.models.fast),
+111:       smart: modelWithOverrides(name, "smart", preset.models.smart),
+112:       summary: modelWithOverrides(name, "summary", preset.models.summary),
+113:     },
+114:   };
+115: }
+116: 
+117: export function getLoveAiProviderStatus() {
+118:   const provider = getLoveAiProvider();
+119:   return {
+120:     name: provider.name,
+121:     label: provider.label,
+122:     keyEnv: provider.keyEnv,
+123:     hasKey: provider.hasKey,
+124:     baseURL: provider.baseURL,
+125:     models: {
+126:       fast: provider.models.fast.id,
+127:       smart: provider.models.smart.id,
+128:       summary: provider.models.summary.id,
+129:     },
+130:   };
+131: }
+132: 
+133: export function getLoveAiModels() {
+134:   return getLoveAiProvider().models;
+135: }
+136: 
+137: export function hasLoveAiKey() {
+138:   const provider = getLoveAiProvider();
+139:   return provider.hasKey && Boolean(provider.baseURL);
+140: }
+141: 
+142: export function createLoveAiClient() {
+143:   const provider = getLoveAiProvider();
+144:   return new OpenAI({
+145:     apiKey: provider.apiKey || "not-set",
+146:     baseURL: provider.baseURL,
+147:     defaultHeaders: provider.defaultHeaders,
+148:   });
+149: }
+
+========================================
+FILE: tests\loveaiProvider.test.js
+========================================
+1: import test from "node:test";
+2: import assert from "node:assert/strict";
+3: import {
+4:   getLoveAiProviderStatus,
+5:   getLoveAiModels,
+6:   hasLoveAiKey,
+7: } from "../loveaiProvider.js";
+8: 
+9: const ENV_KEYS = [
+10:   "LOVEAI_PROVIDER",
+11:   "LOVEAI_API_KEY",
+12:   "LOVEAI_BASE_URL",
+13:   "LOVEAI_FAST_MODEL",
+14:   "LOVEAI_SMART_MODEL",
+15:   "LOVEAI_SUMMARY_MODEL",
+16:   "GROQ_API_KEY",
+17:   "GEMINI_API_KEY",
+18:   "OPENROUTER_API_KEY",
+19: ];
+20: 
+21: function withEnv(next, fn) {
+22:   const previous = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+23:   ENV_KEYS.forEach((key) => delete process.env[key]);
+24:   Object.assign(process.env, next);
+25:   try {
+26:     fn();
+27:   } finally {
+28:     ENV_KEYS.forEach((key) => {
+29:       if (previous[key] === undefined) delete process.env[key];
+30:       else process.env[key] = previous[key];
+31:     });
+32:   }
+33: }
+34: 
+35: test("LoveAI provider defaults to Groq fallback without exposing a fake key", () => {
+36:   withEnv({}, () => {
+37:     const status = getLoveAiProviderStatus();
+38:     assert.equal(status.name, "groq");
+39:     assert.equal(status.keyEnv, "GROQ_API_KEY");
+40:     assert.equal(status.hasKey, false);
+41:     assert.equal(hasLoveAiKey(), false);
+42:   });
+43: });
+44: 
+45: test("LoveAI provider auto-selects Gemini when its key is available", () => {
+46:   withEnv({ GEMINI_API_KEY: "[REDACTED]" }, () => {
+47:     const status = getLoveAiProviderStatus();
+48:     assert.equal(status.name, "gemini");
+49:     assert.equal(status.keyEnv, "GEMINI_API_KEY");
+50:     assert.equal(status.hasKey, true);
+51:     assert.equal(hasLoveAiKey(), true);
+52:   });
+53: });
+54: 
+55: test("LoveAI provider supports explicit OpenRouter and model overrides", () => {
+56:   withEnv({
+57:     LOVEAI_PROVIDER: "openrouter",
+58:     OPENROUTER_API_KEY: "[REDACTED]",
+59:     LOVEAI_SMART_MODEL: "openrouter/test-smart",
+60:   }, () => {
+61:     const status = getLoveAiProviderStatus();
+62:     const models = getLoveAiModels();
+63:     assert.equal(status.name, "openrouter");
+64:     assert.equal(status.hasKey, true);
+65:     assert.equal(models.smart.id, "openrouter/test-smart");
+66:   });
+67: });
+68: 
+69: test("LoveAI custom provider needs both key and base URL", () => {
+70:   withEnv({ LOVEAI_PROVIDER: "custom", LOVEAI_API_KEY: "[REDACTED]" }, () => {
+71:     assert.equal(getLoveAiProviderStatus().name, "custom");
+72:     assert.equal(hasLoveAiKey(), false);
+73:   });
+74: 
+75:   withEnv({
+76:     LOVEAI_PROVIDER: "custom",
+77:     LOVEAI_API_KEY: "[REDACTED]",
+78:     LOVEAI_BASE_URL: "https://example.test/v1",
+79:     LOVEAI_FAST_MODEL: "demo-fast",
+80:     LOVEAI_SMART_MODEL: "demo-smart",
+81:   }, () => {
+82:     const models = getLoveAiModels();
+83:     assert.equal(hasLoveAiKey(), true);
+84:     assert.equal(models.fast.id, "demo-fast");
+85:     assert.equal(models.smart.id, "demo-smart");
+86:   });
+87: });
+
+========================================
+MODEL SWITCHING AND BOT INTEGRATION
+========================================
+
+========================================
+CONTEXT: public\js\main.js
+========================================
+-----
+1420:   } else {
+1421:     statusEl.textContent = `${d.members.length} участников`;
+1422:   }
+1423: 
+1424:   const canOpenProfile = d.type === "direct" && !d.isBotChat && !!entity?.id;
+1425:   const peerTarget = $("#chatPeerTarget");
+1426:   peerTarget.title = canOpenProfile ? "Открыть мини-профиль" : "Информация о чате";
+1427:   peerTarget.setAttribute("aria-label", canOpenProfile ? `Открыть мини-профиль ${entity?.displayName || entity?.username || ""}` : "Открыть информацию о чате");
+1428:   $("#chatSearchBtn").classList.toggle("hidden", !!d.isBotChat);
+1429:   $("#chatMediaBtn")?.classList.toggle("hidden", !!d.isBotChat);
+1430:   const modelToggle = $("#modelToggle");
+1431:   $$(".ai-chat-action").forEach(btn => btn.classList.toggle("hidden", !d.isBotChat));
+1432:   $("#aiHeaderMenu")?.classList.add("hidden");
+1433:   if (d.isBotChat) {
+1434:     modelToggle.classList.remove("hidden");
+1435:     $$(".model-toggle button", modelToggle).forEach(b => b.classList.toggle("active", b.dataset.mode === (d.botModel || "smart")));
+1436:     $("#studioShortcut").classList.remove("hidden");
+1437:   } else {
+1438:     modelToggle.classList.add("hidden");
+1439:     $("#studioShortcut").classList.add("hidden");
+1440:   }
+1441:   applyTypingHeaderStatus();
+1442:   renderChatSmartRail();
+1443: }
+1444: 
+1445: function activeChatMessageList() {
+1446:   return (state.messagesCache.get(state.activeId) || []).filter((message) => !message.deleted);
+1447: }
+1448: 
+1449: function renderChatSmartRail() {
+1450:   const rail = $("#chatSmartRail");
+1451:   if (!rail) return;
+1452:   const detail = state.activeDetail;
+1453:   if (!detail || !state.activeId) {
+-----
+5397:       toast("Нажми ещё раз, чтобы снять закреп");
+5398:       setTimeout(() => {
+5399:         if (btn.dataset.confirmClear === "1") resetPinnedClearConfirm();
+5400:       }, 2600);
+5401:       return;
+5402:     }
+5403:     resetPinnedClearConfirm();
+5404:     clearPinnedMessage();
+5405:   });
+5406: 
+5407:   $$(".model-toggle button", $("#modelToggle")).forEach(btn => {
+5408:     btn.addEventListener("click", async () => {
+5409:       try {
+5410:         await api.setBotModel(state.activeId, btn.dataset.mode);
+5411:         state.activeDetail.botModel = btn.dataset.mode;
+5412:         renderChatHeader();
+5413:       } catch (e) { toast(e.message); }
+5414:     });
+5415:   });
+5416: 
+5417:   $("#backBtn").addEventListener("click", () => goSurfaceBack());
+5418: 
+5419:   document.addEventListener("paste", (e) => {
+5420:     const files = clipboardFiles(e);
+5421:     if (!files.length || !state.activeId) return;
+5422:     e.preventDefault();
+5423:     if (isActiveChatBlocked()) return toast("Пользователь заблокирован локально");
+5424:     handleFilePick(files);
+5425:   });
+5426: 
+
+========================================
+CONTEXT: public\js\api.js
+========================================
+-----
+654:   createDirect:     (userId) => request("POST", "/api/conversations", { type: "direct", userId }),
+655:   createGroup:      (title, memberIds) => request("POST", "/api/conversations", { type: "group", title, memberIds }),
+656:   createLoveAiChat: (title) => request("POST", "/api/conversations/loveai", { title }),
+657:   renameConversation: (id, patch) => request("PATCH", `/api/conversations/${id}`, patch),
+658:   archiveConversation: (id, archived = true) => request("PATCH", `/api/conversations/${id}/archive`, { archived }),
+659:   deleteConversation: (id) => request("DELETE", `/api/conversations/${id}`),
+660:   addMembers:       (id, memberIds) => request("POST", `/api/conversations/${id}/members`, { memberIds }),
+661:   removeMember:     (id, userId) => request("DELETE", `/api/conversations/${id}/members/${userId}`),
+662:   leaveConversation:(id) => request("DELETE", `/api/conversations/${id}/members/me`),
+663:   markRead:         (id) => request("POST", `/api/conversations/${id}/read`),
+664:   setBotModel:      (id, mode) => request("PATCH", `/api/conversations/${id}/bot-model`, { mode }),
+665:   setPinnedMessage: (id, messageId = null) => request("PATCH", `/api/conversations/${id}/pinned-message`, { messageId }),
+666: 
+667:   getMessages: (id, before, options = {}) => apiReadRequest(`/api/conversations/${id}/messages${before ? `?before=${encodeURIComponent(before)}` : ""}`, options),
+668:   searchMessages: (id, q, options = {}) => apiReadRequest(`/api/conversations/${id}/messages/search?q=${encodeURIComponent(q)}`, options),
+669:   sendMessage: (id, payload) => request("POST", `/api/conversations/${id}/messages`, payload),
+670:   editMessage: (msgId, content) => request("PATCH", `/api/messages/${msgId}`, { content }),
+671:   deleteMessage: (msgId) => request("DELETE", `/api/messages/${msgId}`),
+672:   reactMessage: (msgId, reaction = "❤️") => request("POST", `/api/messages/${msgId}/react`, { reaction }),
+673: 
+674:   async upload(file, kind, options = {}) {
+675:     const fd = new FormData();
+676:     fd.append("file", file);
+677:     if (kind) fd.append("kind", kind);
+678:     return uploadForm("/api/upload", fd, options);
+679:   },
+
+========================================
+CONTEXT: routes\conversations.routes.js
+========================================
+-----
+1: import { Router } from "express";
+2: import { requireAuth } from "./auth.routes.js";
+3: import { findUserById, publicUser, ensureBotUser } from "../auth.js";
+4: import {
+5:   getConversationsForUser, getConversationById, getMembers, isMember,
+6:   createConversation, deleteConversation, getOrCreateDirectConversation, updateConversation,
+7:   updateMemberRole, removeMember, updateLastRead, addMember,
+8:   getMessageById, getPinnedMessage, setPinnedMessage, getOrCreateLoveAiConversation,
+9: } from "../store.js";
+10: import { setModelPref, getModelPref } from "../bot.js";
+11: import { broadcastToConversation, sendToUser } from "../ws.js";
+12: import { jsonStore } from "../db.js";
+13: import { canMessageBySettings, isFollowing } from "../privacy.js";
+14: 
+15: const router = Router();
+16: const MAX_GROUP_MEMBERS = 100;
+17: const MAX_MEMBER_ADD_BATCH = 25;
+18: 
+19: function cleanTitle(value, fallback = "") {
+20:   return String(value || fallback).replace(/\u0000/g, "").replace(/\s+/g, " ").trim().slice(0, 100);
+21: }
+22: 
+23: function cleanUserIds(values = []) {
+24:   return [...new Set((Array.isArray(values) ? values : [])
+25:     .map(Number)
+-----
+96: });
+97: 
+98: router.get("/api/conversations/:id", requireAuth(), requireMember, async (req, res) => {
+99:   const members = await getMembers(req.conversation.id);
+100:   const pinnedMessage = await getPinnedMessage(req.conversation.id, req.session.user_id);
+101:   res.json({
+102:     id: req.conversation.id,
+103:     type: req.conversation.type,
+104:     title: req.conversation.title,
+105:     isBotChat: !!req.conversation.is_bot_chat,
+106:     botModel: req.conversation.is_bot_chat ? getModelPref(req.conversation.id) : undefined,
+107:     pinnedMessage,
+108:     members: members.map(m => ({
+109:       ...publicUser({ id: m.user_id, username: m.username, display_name: m.display_name, avatar_url: m.avatar_url, is_bot: m.is_bot, status: m.status, last_seen: m.last_seen }),
+110:       role: m.role,
+111:       lastReadAt: m.last_read_at || 0,
+112:     })),
+113:   });
+114: });
+115: 
+116: router.patch("/api/conversations/:id", requireAuth(), requireMember, async (req, res) => {
+117:   const body = req.body || {};
+118:   if (req.conversation.type !== "group" && !req.conversation.is_bot_chat) return res.status(400).json({ error: "Лише групи та AI-чати можна перейменувати" });
+119:   if (req.conversation.is_bot_chat) {
+120:     const patch = {};
+121:     if (body.title !== undefined) patch.title = cleanTitle(body.title, "LoveAI") || "LoveAI";
+-----
+221: });
+222: 
+223: router.post("/api/conversations/:id/read", requireAuth(), requireMember, async (req, res) => {
+224:   await updateLastRead(req.conversation.id, req.session.user_id);
+225:   await broadcastToConversation(req.conversation.id, {
+226:     type: "read", conversationId: req.conversation.id, userId: req.session.user_id, at: Date.now(),
+227:   }, { excludeUserId: req.session.user_id });
+228:   res.json({ ok: true });
+229: });
+230: 
+231: router.patch("/api/conversations/:id/bot-model", requireAuth(), requireMember, async (req, res) => {
+232:   if (!req.conversation.is_bot_chat) return res.status(400).json({ error: "Не бот-чат" });
+233:   const mode = req.body?.mode === "fast" ? "fast" : "smart";
+234:   setModelPref(req.conversation.id, mode);
+235:   res.json({ ok: true, mode });
+236: });
+237: 
+238: export default router;
+
+========================================
+CONTEXT: routes\messages.routes.js
+========================================
+-----
+1: import { Router } from "express";
+2: import { requireAuth } from "./auth.routes.js";
+3: import { findUserById } from "../auth.js";
+4: import {
+5:   getConversationById, isMember, getMessages, createMessage, shapeMessage,
+6:   getMessageById, editMessage, deleteMessage, searchMessages,
+7:   withMessageReactions, reactMessage, getMembers,
+8: } from "../store.js";
+9: import { broadcastToConversation, sendToUser } from "../ws.js";
+10: import { handleBotMessage } from "../bot.js";
+11: import { ensureBotUser } from "../auth.js";
+12: import { displayMediaName } from "../public/js/app/textEncodingUtils.js";
+13: 
+14: const router = Router();
+15: const ALLOWED_MESSAGE_TYPES = new Set(["text", "image", "file", "audio"]);
+16: const MAX_MESSAGE_TEXT = 4000;
+17: const MAX_FILE_NAME = 160;
+18: const MAX_FILE_SIZE = 25 * 1024 * 1024;
+19: 
+20: function cleanText(value, max = MAX_MESSAGE_TEXT) {
+21:   return String(value || "").replace(/\u0000/g, "").trim().slice(0, max);
+22: }
+23: 
+24: function cleanFileUrl(value) {
+25:   const url = String(value || "");
+-----
+98:     type, content, fileUrl, fileName, fileSize, replyToId,
+99:   });
+100:   const shaped = await attachSenderPreview(req.conversation.id, shapeMessage(msg));
+101: 
+102:   await broadcastToConversation(req.conversation.id, { type: "message:new", message: shaped });
+103:   res.json(shaped);
+104: 
+105:   // Fire the LoveAI bot asynchronously so the sender's request isn't blocked on an LLM call.
+106:   if (req.conversation.is_bot_chat && type === "text") {
+107:     const bot = await ensureBotUser();
+108:     handleBotMessage(req.conversation.id, content, () => {
+109:       broadcastToConversation(req.conversation.id, { type: "typing", conversationId: req.conversation.id, userId: bot.id, isTyping: true });
+110:     }).then((botMsg) => {
+111:       broadcastToConversation(req.conversation.id, { type: "typing", conversationId: req.conversation.id, userId: bot.id, isTyping: false });
+112:       if (botMsg) broadcastToConversation(req.conversation.id, { type: "message:new", message: botMsg });
+113:     }).catch((e) => console.error("bot handling failed:", e.message));
+114:   }
+115: });
+116: 
+117: router.post("/api/messages/:msgId/react", requireAuth(), async (req, res) => {
+118:   const existing = await getMessageById(req.params.msgId);
+119:   if (!existing) return res.status(404).json({ error: "Сообщение не найдено" });
+120:   if (!(await isMember(existing.conversation_id, req.session.user_id))) {
+121:     return res.status(403).json({ error: "Вы не участник этого чата" });
+122:   }
+123: 
+
+========================================
+CONTEXT: server.js
+========================================
+-----
+2: import cors from "cors";
+3: import dotenv from "dotenv";
+4: import http from "http";
+5: import path from "path";
+6: import fs from "fs";
+7: import { pathToFileURL } from "url";
+8: 
+9: import { isDbAvailable } from "./db.js";
+10: import { ensureStorageSchema } from "./store.js";
+11: import { ensureBotUser } from "./auth.js";
+12: import { getLoveAiProviderStatus } from "./loveaiProvider.js";
+13: import { attachWebSocketServer } from "./ws.js";
+14: import { errorHandler, notFoundHandler } from "./middleware/errorHandler.js";
+15: import {
+16:   apiOnly, blockSensitivePaths, corsOptions, createRateLimit, privacyHeaders, securityHeaders, writeOnly,
+17: } from "./middleware/security.js";
+18: 
+19: import authRoutes from "./routes/auth.routes.js";
+20: import usersRoutes from "./routes/users.routes.js";
+21: import conversationsRoutes from "./routes/conversations.routes.js";
+22: import messagesRoutes from "./routes/messages.routes.js";
+23: import uploadRoutes from "./routes/upload.routes.js";
+24: import studioRoutes from "./routes/studio.routes.js";
+25: import socialRoutes from "./routes/social.routes.js";
+26: import mediaRoutes from "./routes/media.routes.js";
+27: 
+-----
+98:   const server = http.createServer(app);
+99:   attachWebSocketServer(server);
+100:   await ensureStorageSchema();
+101:   await ensureBotUser();
+102:   await new Promise((resolve) => server.listen(port, host, resolve));
+103:   return server;
+104: }
+105: 
+106: async function startFromCli() {
+107:   await startServer({ port: PORT });
+108:   const loveAi = getLoveAiProviderStatus();
+109:   console.log(`\nLoveGram -> http://localhost:${PORT}`);
+110:   console.log(`Storage: ${isDbAvailable() ? "PostgreSQL" : "JSON files (./data/)"}`);
+111:   console.log(`LoveAI bot: ${loveAi.hasKey ? "connected" : "fallback mode"} via ${loveAi.label} (${loveAi.keyEnv})`);
+112:   console.log(`LoveAI models: fast=${loveAi.models.fast}, smart=${loveAi.models.smart}`);
+113:   console.log(`Image generation: ${process.env.NVIDIA_API_KEY_IMG ? "enabled" : "disabled, no NVIDIA_API_KEY_IMG"}`);
+114: }
+115: 
+116: const isCliRun = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+117: if (isCliRun) {
+118:   startFromCli().catch((err) => {
+119:     console.error(err);
+120:     process.exit(1);
+121:   });
+122: }
+
+========================================
+SELECTED PROVIDER AND MODEL NAMES
+========================================
+LOVEAI_PROVIDER=openrouter
+LOVEAI_FAST_MODEL=openrouter/free
+LOVEAI_SMART_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free
+LOVEAI_SUMMARY_MODEL=inclusionai/ling-3.0-flash:free
+
+========================================
+END OF REPORT
+========================================

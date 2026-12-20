@@ -1,0 +1,39 @@
+{
+  "name": "lovegram",
+  "version": "1.0.0",
+  "description": "LoveGram — месенджер у стилі Telegram зі вбудованим AI-другом LoveAI",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "extractor:start": "node media-extractor/server.js",
+    "test": "node --test",
+    "check": "node scripts/check-project.mjs",
+    "android:sync": "npx cap sync android",
+    "android:open": "npx cap open android",
+    "android:run": "npx cap run android",
+    "android:apk": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android-apk.ps1",
+    "db:init": "psql -U postgres -f schema.sql"
+  },
+  "dependencies": {
+    "@capacitor/android": "^8.4.1",
+    "@capacitor/cli": "^8.4.1",
+    "@capacitor/core": "^8.4.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "multer": "^2.2.0",
+    "nodemailer": "^6.9.14",
+    "openai": "^4.52.7",
+    "pg": "^8.12.0",
+    "sharp": "^0.35.3",
+    "ws": "^8.18.0"
+  },
+  "notes": {
+    "pg": "Optional — used only if DATABASE_URL or DB_HOST is set in .env",
+    "nodemailer": "Optional — needed only for email verification",
+    "GROQ_API_KEY": "Optional — without it LoveAI bot replies with a friendly notice instead of AI text",
+    "NVIDIA_API_KEY_IMG": "Optional — needed only for /img image generation in LoveAI chat"
+  }
+}
